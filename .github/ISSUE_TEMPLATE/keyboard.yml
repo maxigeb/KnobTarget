@@ -1,0 +1,21 @@
+name: Keyboard report
+description: Tell us whether your volume knob works
+title: "Keyboard: "
+labels: [keyboard]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Keyboard model
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Does the knob work?
+      options:
+        - "Yes"
+        - Only with alternative knob detection
+        - "No"
+    validations:
+      required: true
