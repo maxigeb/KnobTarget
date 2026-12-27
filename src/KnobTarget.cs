@@ -20,7 +20,7 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Choose which app your keyboard's volume knob controls")]
 [assembly: AssemblyProduct("KnobTarget")]
 [assembly: AssemblyCopyright("MIT License")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace KnobTarget
 {
@@ -115,6 +115,42 @@ namespace KnobTarget
         [PreserveSig] int GetMute(out int mute);
     }
 
+    [ComImport, Guid("657804FA-D6AD-4496-8A60-352752AF4F89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolumeCallback
+    {
+        [PreserveSig] int OnNotify(IntPtr data);
+    }
+
+    /// <summary>Lets Windows report changes of the master volume at once. Called on a system thread.</summary>
+    class MasterWatcher : IAudioEndpointVolumeCallback
+    {
+        readonly Action changed;
+        IAudioEndpointVolume volume;
+        IntPtr self;
+
+        public MasterWatcher(IAudioEndpointVolume endpoint, Action onChange)
+        {
+            changed = onChange;
+            volume = endpoint;
+            self = Marshal.GetComInterfaceForObject(this, typeof(IAudioEndpointVolumeCallback));
+            volume.RegisterControlChangeNotify(self);
+        }
+
+        public int OnNotify(IntPtr data)
+        {
+            try { changed(); }
+            catch { }
+            return 0;
+        }
+
+        public void Stop()
+        {
+            try { volume.UnregisterControlChangeNotify(self); Marshal.Release(self); Marshal.ReleaseComObject(volume); }
+            catch { }
+            volume = null;
+        }
+    }
+
     /// <summary>One row in the window: an app (all of its audio sessions) or the master volume.</summary>
     class Entry
     {
@@ -138,6 +174,8 @@ namespace KnobTarget
         IMMDeviceEnumerator enumerator;
         object masterVolume;
         public string LastError;
+        public Action<float> MasterSet;
+        public Action<bool> MasterMuted;
         int sessionError;
 
         public AudioEngine() { Entries.Add(master); }
@@ -364,8 +402,37 @@ namespace KnobTarget
                 if (e.IsMaster) ((IAudioEndpointVolume)masterVolume).SetMasterVolumeLevelScalar(level, IntPtr.Zero);
                 else foreach (object s in e.Sessions) ((ISimpleAudioVolume)s).SetMasterVolume(level, IntPtr.Zero);
                 e.Volume = level;
+                if (e.IsMaster && MasterSet != null) MasterSet(level);
             }
             catch { }
+        }
+
+        /// <summary>Starts watching the default playback device. Null if that is not possible.</summary>
+        public MasterWatcher Watch(Action onChange)
+        {
+            IMMDevice device = null;
+            try
+            {
+                if (enumerator == null || enumerator.GetDefaultAudioEndpoint(0, 1, out device) != 0) return null;
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                object obj;
+                if (device.Activate(ref iid, 23, IntPtr.Zero, out obj) != 0) return null;
+                return new MasterWatcher((IAudioEndpointVolume)obj, onChange);
+            }
+            catch { return null; }
+            finally { Release(device); }
+        }
+
+        /// <summary>Reads the master volume without touching anything else. False if there is no device.</summary>
+        public bool ReadMaster(out float level, out bool mute)
+        {
+            level = 0f; mute = false;
+            int m;
+            var v = masterVolume as IAudioEndpointVolume;
+            try { if (v == null || v.GetMasterVolumeLevelScalar(out level) != 0 || v.GetMute(out m) != 0) return false; }
+            catch { return false; }
+            mute = m != 0;
+            return true;
         }
 
         public void SetMute(Entry e, bool mute)
@@ -376,6 +443,7 @@ namespace KnobTarget
                 if (e.IsMaster) ((IAudioEndpointVolume)masterVolume).SetMute(mute ? 1 : 0, IntPtr.Zero);
                 else foreach (object s in e.Sessions) ((ISimpleAudioVolume)s).SetMute(mute ? 1 : 0, IntPtr.Zero);
                 e.Muted = mute;
+                if (e.IsMaster && MasterMuted != null) MasterMuted(mute);
             }
             catch { }
         }
@@ -390,6 +458,14 @@ namespace KnobTarget
     }
 
     // ---------------------------------------------------------------- Win32
+
+    class Front
+    {
+        public bool Fullscreen, Shell, Exclusive;
+        public IntPtr Monitor;
+        public Rectangle Area;
+        public string Details;
+    }
 
     static class Native
     {
@@ -406,6 +482,104 @@ namespace KnobTarget
         [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect r);
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, int flags);
+        [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int max);
+        [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+        [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int Size; public Rect Monitor, Work; public int Flags; }
+
+        public static IntPtr MonitorOf(IntPtr hwnd) { return MonitorFromWindow(hwnd, 2); }
+
+        [StructLayout(LayoutKind.Sequential)] struct Pt { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)] struct Blend { public byte Op, Flags, Alpha, Format; }
+        [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr dst, ref Pt pos, ref Pt size, IntPtr src, ref Pt srcPos, int key, ref Blend blend, int flags);
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+
+        /// <summary>Shows a picture with soft edges as the content of a layered window.</summary>
+        public static void SetLayered(IntPtr hwnd, Bitmap picture, Point at, byte alpha)
+        {
+            IntPtr screen = GetDC(IntPtr.Zero), dc = CreateCompatibleDC(screen), bmp = IntPtr.Zero, old = IntPtr.Zero;
+            try
+            {
+                bmp = picture.GetHbitmap(Color.FromArgb(0));
+                old = SelectObject(dc, bmp);
+                var pos = new Pt { X = at.X, Y = at.Y };
+                var size = new Pt { X = picture.Width, Y = picture.Height };
+                var zero = new Pt();
+                var blend = new Blend { Alpha = alpha, Format = 1 };
+                UpdateLayeredWindow(hwnd, screen, ref pos, ref size, dc, ref zero, 0, ref blend, 2);
+            }
+            finally
+            {
+                ReleaseDC(IntPtr.Zero, screen);
+                if (bmp != IntPtr.Zero) { SelectObject(dc, old); DeleteObject(bmp); }
+                DeleteDC(dc);
+            }
+        }
+
+        [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr process, int kind, ref Throttling info, int size);
+        [StructLayout(LayoutKind.Sequential)] struct Throttling { public int Version, ControlMask, StateMask; }
+
+        /// <summary>Windows slows down programs without a visible window. During a game the knob should react at once.</summary>
+        public static void StayResponsive(bool on)
+        {
+            try
+            {
+                using (Process p = Process.GetCurrentProcess())
+                {
+                    p.PriorityClass = on ? ProcessPriorityClass.AboveNormal : ProcessPriorityClass.Normal;
+                    var info = new Throttling { Version = 1, ControlMask = on ? 5 : 0, StateMask = 0 }; // 1 = speed, 4 = timers
+                    SetProcessInformation(p.Handle, 4, ref info, Marshal.SizeOf(typeof(Throttling)));
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>Describes the window in front. Fullscreen covers exclusive and borderless mode.</summary>
+        public static Front Foreground()
+        {
+            bool fullscreen, shell;
+            int state = 0;
+            try { SHQueryUserNotificationState(out state); }
+            catch { }
+            fullscreen = state == 2 || state == 3; // Windows itself reports a fullscreen app
+            shell = false;
+            IntPtr h = GetForegroundWindow();
+            Rect r = new Rect();
+            var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+            var name = new StringBuilder(64);
+            uint pid = 0;
+            bool known = h != IntPtr.Zero && GetWindowRect(h, out r) && GetMonitorInfo(MonitorFromWindow(h, 2), ref info);
+            if (h != IntPtr.Zero) { GetClassName(h, name, name.Capacity); GetWindowThreadProcessId(h, out pid); }
+            string path = pid == 0 ? null : ProcessPath(pid);
+            string exe = path == null ? "?" : Path.GetFileName(path).ToLowerInvariant();
+            // The desktop and the places where people change the master volume on purpose.
+            shell = exe == "explorer.exe" || exe == "shellexperiencehost.exe" || exe == "shellhost.exe" || exe == "sndvol.exe"
+                || exe == "systemsettings.exe" || exe == "applicationframehost.exe" || exe == "startmenuexperiencehost.exe" || exe == "searchhost.exe";
+            if (known)
+            {
+                Rect m = info.Monitor;
+                double w = Math.Min(r.Right, m.Right) - Math.Max(r.Left, m.Left), t = Math.Min(r.Bottom, m.Bottom) - Math.Max(r.Top, m.Top);
+                // A little tolerance: with display scaling the sizes can be off by a few pixels.
+                if (w > 0 && t > 0 && w * t >= 0.985 * (m.Right - m.Left) * (m.Bottom - m.Top)) fullscreen = true;
+            }
+            if (shell) fullscreen = false;
+            var f = new Front { Fullscreen = fullscreen, Shell = shell, Exclusive = state == 3 && !shell };
+            if (known) { f.Monitor = MonitorFromWindow(h, 2); f.Area = Rectangle.FromLTRB(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom); }
+            f.Details = exe + " [" + name + "] " + r.Left + "," + r.Top + "," + r.Right + "," + r.Bottom + " on "
+                + info.Monitor.Left + "," + info.Monitor.Top + "," + info.Monitor.Right + "," + info.Monitor.Bottom + " state=" + state;
+            return f;
+        }
+
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, uint pid);
@@ -442,6 +616,12 @@ namespace KnobTarget
     {
         public int X = int.MinValue, Y = int.MinValue, Step = 2, Modifier = Native.MOD_CONTROL;
         public bool TopMost = true, Hook;
+        public int Overlay = 1;       // 0 = off, 1 = when something changes, 2 = always in fullscreen
+        public int OverlayPlace = 0;  // 0 top left, 1 top center, 2 top right, 3 bottom left, 4 bottom right
+        public bool OverlayAll;       // show the icons of all visible apps
+        public bool HideInFullscreen = true, OverlayExclusive, SkipMaster;
+        public int SwitchNotches = 3; // notches per app while switching
+        public int GameMode = 1; // 0 = off, 1 = in fullscreen, 2 = always
         public string Target = Entry.MasterKey, TargetName = "";
         public Dictionary<string, string> Hidden = new Dictionary<string, string>(); // key -> display name
 
@@ -481,6 +661,14 @@ namespace KnobTarget
                     else if (k == "modifier" && (n == 1 || n == 2 || n == 4)) s.Modifier = n;
                     else if (k == "topmost") s.TopMost = v != "0";
                     else if (k == "language" && (v == "en" || v == "de")) s.Language = v;
+                    else if (k == "overlay" && isNum && n >= 0 && n <= 2) s.Overlay = n;
+                    else if (k == "overlayplace" && isNum && n >= 0 && n <= 4) s.OverlayPlace = n;
+                    else if (k == "overlayall") s.OverlayAll = v == "1";
+                    else if (k == "skipmaster") s.SkipMaster = v == "1";
+                    else if (k == "overlayexclusive") s.OverlayExclusive = v == "1";
+                    else if (k == "hideinfullscreen") s.HideInFullscreen = v != "0";
+                    else if (k == "switchnotches" && isNum && n >= 1 && n <= 10) s.SwitchNotches = n;
+                    else if (k == "gamemode" && isNum && n >= 0 && n <= 2) s.GameMode = n;
                     else if (k == "hook") s.Hook = v == "1";
                     else if (k == "target" && v != "") s.Target = v;
                     else if (k == "targetname") s.TargetName = v;
@@ -502,7 +690,8 @@ namespace KnobTarget
                 var lines = new List<string>
                 {
                     "x=" + X.ToString(CultureInfo.InvariantCulture), "y=" + Y.ToString(CultureInfo.InvariantCulture),
-                    "step=" + Step, "modifier=" + Modifier, "topmost=" + (TopMost ? 1 : 0), "hook=" + (Hook ? 1 : 0),
+                    "step=" + Step, "modifier=" + Modifier, "topmost=" + (TopMost ? 1 : 0), "hook=" + (Hook ? 1 : 0), "gamemode=" + GameMode, "switchnotches=" + SwitchNotches,
+                    "overlay=" + Overlay, "overlayplace=" + OverlayPlace, "overlayall=" + (OverlayAll ? 1 : 0), "hideinfullscreen=" + (HideInFullscreen ? 1 : 0), "overlayexclusive=" + (OverlayExclusive ? 1 : 0), "skipmaster=" + (SkipMaster ? 1 : 0),
                     "language=" + Language, "target=" + Target, "targetname=" + TargetName
                 };
                 foreach (KeyValuePair<string, string> h in Hidden) lines.Add("hidden=" + h.Key + "|" + h.Value);
@@ -517,7 +706,7 @@ namespace KnobTarget
 
     class MainForm : Form
     {
-        static readonly Color Bg = Color.FromArgb(24, 26, 31), RowSel = Color.FromArgb(38, 48, 64), RowHover = Color.FromArgb(33, 36, 43),
+        internal static readonly Color Bg = Color.FromArgb(24, 26, 31), RowSel = Color.FromArgb(38, 48, 64), RowHover = Color.FromArgb(33, 36, 43),
             Accent = Color.FromArgb(84, 160, 255), Track = Color.FromArgb(62, 66, 76), Fg = Color.FromArgb(236, 238, 242),
             Dim = Color.FromArgb(160, 166, 178), Red = Color.FromArgb(255, 120, 112), Green = Color.FromArgb(86, 204, 140);
 
@@ -546,6 +735,8 @@ namespace KnobTarget
         {
             if (settings.Language != "") L.Code = settings.Language;
             audio = new AudioEngine();
+            audio.MasterMuted = delegate(bool m) { guardMute = m; };
+            audio.MasterSet = delegate(float level) { if (guarding && !puttingBack) guardLevel = levelBefore = level; };
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96f;
             nameFont = new Font("Segoe UI", 13f * dpi, FontStyle.Regular, GraphicsUnit.Pixel);
             boldFont = new Font("Segoe UI", 13f * dpi, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -578,6 +769,9 @@ namespace KnobTarget
             PlaceWindow();
 
             MigrateAutostart();
+
+            gameTimer.Interval = 25;
+            gameTimer.Tick += delegate { CheckGuard(); };
 
             timer.Interval = 100;
             timer.Tick += delegate { OnTick(); };
@@ -641,12 +835,26 @@ namespace KnobTarget
             LayoutRows();
         }
 
+        int switchCount, switchDir, switchAt;
+
+        /// <summary>The first notch switches at once, further ones only every few notches, so a quick turn does not skip apps.</summary>
+        void SwitchApp(int dir)
+        {
+            int now = Environment.TickCount;
+            if (dir != switchDir || now - switchAt > 400) switchCount = 0;
+            switchDir = dir;
+            switchAt = now;
+            if (switchCount++ % settings.SwitchNotches == 0) Cycle(dir);
+        }
+
         void Cycle(int dir)
         {
             SetTab(0);
             if (visible.Count == 0) return;
-            int i = visible.IndexOf(Target);
-            Select(visible[((i + dir) % visible.Count + visible.Count) % visible.Count]);
+            int i = visible.IndexOf(Target), n = visible.Count;
+            i = ((i + dir) % n + n) % n;
+            if (settings.SkipMaster && visible[i].IsMaster && n > 1) i = ((i + dir) % n + n) % n;
+            Select(visible[i]);
         }
 
         // ---- Keys
@@ -701,17 +909,181 @@ namespace KnobTarget
             return Native.CallNextHookEx(hook, code, w, l);
         }
 
+        // Game mode: some games keep global hotkeys from working, so the knob still changes the master volume.
+        // Instead of intercepting keys, watch the master volume, put it back and apply the change to the
+        // selected app. This uses nothing but the normal Windows volume interface.
+        readonly System.Windows.Forms.Timer gameTimer = new System.Windows.Forms.Timer();
+        bool guarding, guardFailed, puttingBack, overlayPending;
+        MasterWatcher watcher;
+        int lastKeyAt;
+        float guardLevel, levelBefore;
+        bool guardMute;
+        const float Headroom = 0.96f; // at 100 % a turn upwards would not be visible
+
+        Front front = new Front();
+        readonly OverlayForm overlay = new OverlayForm();
+        bool steppedAside;
+        IntPtr ownMonitor;
+
+        /// <summary>
+        /// Any window on top disturbs an exclusive fullscreen game (flicker, minimizing), so the main window
+        /// steps aside while a fullscreen app uses the same monitor and comes back afterwards.
+        /// </summary>
+        void UpdateVisibility()
+        {
+            if (!steppedAside && Visible && !Minimized) ownMonitor = Native.MonitorOf(Handle);
+            bool away = front.Fullscreen && settings.HideInFullscreen && !draggingWindow && (front.Monitor == IntPtr.Zero ? steppedAside : front.Monitor == ownMonitor);
+            if (away && !steppedAside && Visible && !Minimized)
+            {
+                Log.Line("window steps aside");
+                settings.X = Left; settings.Y = Top;
+                steppedAside = true;
+                Hide();
+            }
+            else if (!away && steppedAside)
+            {
+                Log.Line("window is back");
+                steppedAside = false;
+                PlaceWindow(); // the game may have moved windows by changing the resolution
+                Show();
+            }
+        }
+
+        void UpdateOverlay(bool changed)
+        {
+            // Real exclusive fullscreen hides every other window. With the fullscreen optimizations of Windows it often
+            // works anyway, but it can flicker, so it is opt-in. KnobTarget never hooks into a game to force it.
+            bool possible = settings.Overlay != 0 && (!front.Exclusive || settings.OverlayExclusive);
+            bool always = settings.Overlay == 2 && front.Fullscreen;
+            bool needed = front.Fullscreen || !Visible || Minimized;
+            if (!possible || !needed) { overlay.Vanish(); return; }
+            Rectangle area = front.Area.Width > 0 ? front.Area : Screen.PrimaryScreen.Bounds;
+            if (changed) Log.Line("overlay shown, exclusive=" + front.Exclusive);
+            if (changed || always) overlay.Present(settings.OverlayAll ? visible : null, Target, area, settings.OverlayPlace, dpi, always, changed);
+            else overlay.Refresh(Target);
+        }
+
+        void UpdateGuard()
+        {
+            Entry t = Target;
+            front = Native.Foreground();
+            UpdateVisibility();
+            bool want = settings.GameMode != 0 && !guardFailed && t.Present && !draggingBar
+                && (settings.GameMode == 2 ? !front.Shell && Form.ActiveForm == null : front.Fullscreen);
+            Log.State("front=" + front.Details + " fullscreen=" + front.Fullscreen + " away=" + steppedAside + " | target=" + t.Key + " present=" + t.Present + " mode=" + settings.GameMode
+                + " hook=" + settings.Hook + " failedKeys=" + failedKeys + " failed=" + guardFailed + " want=" + want);
+            Entry master = audio.Find(Entry.MasterKey);
+            if (want && guarding && !t.IsMaster && guardLevel > Headroom)
+            {
+                // The user turned the master volume all the way up and then went back to an app.
+                levelBefore = guardLevel;
+                PutBack(master, Headroom);
+                return;
+            }
+            if (want == guarding) return;
+            if (want)
+            {
+                float level; bool mute;
+                if (!audio.ReadMaster(out level, out mute)) return;
+                levelBefore = guardLevel = level;
+                guardMute = mute;
+                if (level > Headroom && !PutBack(master, Headroom)) return;
+                guarding = true;
+                Log.Line("game mode ON, master " + level + (mute ? " muted" : ""));
+                gameTimer.Start();
+                Native.StayResponsive(true);
+                // The timer stays as a fallback; the notification makes the display follow the knob without delay.
+                watcher = audio.Watch(delegate { if (IsHandleCreated) BeginInvoke(new Action(CheckGuard)); });
+            }
+            else StopGuard();
+        }
+
+        /// <summary>Sets the master volume and checks that the device accepted it. If not, game mode stays off.</summary>
+        bool PutBack(Entry master, float wanted)
+        {
+            float level; bool mute;
+            puttingBack = true;
+            audio.SetVolume(master, wanted);
+            puttingBack = false;
+            if (!audio.ReadMaster(out level, out mute) || Math.Abs(level - wanted) > 0.04f)
+            {
+                Log.Line("master volume not accepted: wanted " + wanted + ", got " + level);
+                guardFailed = true;
+                StopGuard();
+                return false;
+            }
+            guardLevel = level; // some devices round to their own steps
+            return true;
+        }
+
+        void StopGuard()
+        {
+            if (!guarding) return;
+            guarding = false;
+            Log.Line("game mode OFF");
+            if (watcher != null) { watcher.Stop(); watcher = null; }
+            Native.StayResponsive(false);
+            gameTimer.Stop();
+            if (levelBefore > Headroom) audio.SetVolume(audio.Find(Entry.MasterKey), levelBefore);
+        }
+
+        void CheckGuard()
+        {
+            float level; bool mute;
+            if (!guarding || !audio.ReadMaster(out level, out mute)) return;
+            Entry master = audio.Find(Entry.MasterKey);
+            int mods = Native.GetAsyncKeyState(settings.Modifier == Native.MOD_ALT ? 0x12 : settings.Modifier == Native.MOD_SHIFT ? 0x10 : 0x11) < 0 ? settings.Modifier : 0;
+            float delta = level - guardLevel;
+            bool moved = Math.Abs(delta) >= 0.005f;
+            if (Target.IsMaster && mods == 0)
+            {
+                // The master volume itself is selected: let the change happen. Keep watching, because
+                // Ctrl + knob must still lead back to the apps.
+                if (!moved && mute == guardMute) return;
+                guardMute = mute;
+                if (moved) guardLevel = levelBefore = level;
+                audio.ReadLevels();
+                ShowFlash(moved ? (delta > 0 ? Native.VK_UP : Native.VK_DOWN) : Native.VK_MUTE, false);
+                return;
+            }
+            if (mute != guardMute)
+            {
+                bool wanted = guardMute;
+                audio.SetMute(master, wanted);
+                if (!moved) { OnWheelKey(Native.VK_MUTE, 0); return; }
+            }
+            if (!moved) return;
+            Log.Line("master changed by " + delta + " -> " + Target.Key);
+            if (!PutBack(master, guardLevel)) return;
+            // Windows moves the master volume by 2 % per notch.
+            int notches = Math.Min(10, Math.Max(1, (int)Math.Round(Math.Abs(delta) * 50)));
+            if (mods == 0) OnWheelKey(delta > 0 ? Native.VK_UP : Native.VK_DOWN, 0, notches);
+            else for (int i = 0; i < notches; i++) OnWheelKey(delta > 0 ? Native.VK_UP : Native.VK_DOWN, mods);
+        }
+
         string flash;
         int flashUntil;
 
-        void OnWheelKey(int vk, int mods)
+        void OnWheelKey(int vk, int mods, int notches = 1)
         {
+            Log.Line("key " + vk.ToString("X") + " mods=" + mods + " target=" + Target.Key + " vol=" + Target.Volume + " guard=" + guarding);
             bool choose = (mods & settings.Modifier) != 0;
             if (vk == Native.VK_MUTE) audio.SetMute(Target, !Target.Muted);
-            else if (choose) Cycle(vk == Native.VK_UP ? -1 : 1);
-            else audio.Step(Target, vk == Native.VK_UP ? settings.Step : -settings.Step);
+            else if (choose) SwitchApp(vk == Native.VK_UP ? -1 : 1);
+            else audio.Step(Target, (vk == Native.VK_UP ? settings.Step : -settings.Step) * notches);
+            ShowFlash(vk, choose);
+        }
+
+        void ShowFlash(int vk, bool choose)
+        {
             flash = vk == Native.VK_MUTE ? L.T("Mute key detected", "Mute-Taste erkannt") : L.T("Knob detected: ", "Rad erkannt: ") + (choose ? L.T("app switched", "Programm gewechselt") : vk == Native.VK_UP ? L.T("louder", "lauter") : L.T("quieter", "leiser"));
             flashUntil = tick + 15;
+            lastKeyAt = Environment.TickCount;
+            if (!overlayPending)
+            {
+                overlayPending = true; // several quick notches are drawn once
+                BeginInvoke(new Action(delegate { overlayPending = false; UpdateOverlay(true); }));
+            }
             Invalidate();
         }
 
@@ -732,6 +1104,7 @@ namespace KnobTarget
             }
             if (m.Msg == Native.WM_MOUSEACTIVATE) { m.Result = (IntPtr)3; return; } // MA_NOACTIVATE
             if (m.Msg == Program.ShowMessage) { ShowWindow(); return; }
+            if (m.Msg == Program.ReplaceMessage && m.WParam.ToInt32() != Process.GetCurrentProcess().Id) { quitting = true; Close(); return; }
             base.WndProc(ref m);
         }
 
@@ -740,12 +1113,19 @@ namespace KnobTarget
         void OnTick()
         {
             tick++;
-            if (tick % 10 == 0 && !draggingBar)
+            Log.Master(audio.Find(Entry.MasterKey).Volume, guarding);
+            if (tick % 5 == 0) UpdateGuard();
+            UpdateOverlay(false);
+            // Reading all audio sessions takes a moment, so never do it while the knob is being turned.
+            bool busy = Environment.TickCount - lastKeyAt < 1200;
+            if (tick % (guarding ? 30 : 10) == 0 && !draggingBar && !busy)
             {
+                var clock = Stopwatch.StartNew();
                 audio.Refresh(settings.Target);
+                if (clock.ElapsedMilliseconds > 20) Log.Line("reading sessions took " + clock.ElapsedMilliseconds + " ms");
                 LayoutRows();
                 // Some fullscreen games push other windows back; bring ours up again without taking focus.
-                if (settings.TopMost && Visible && !Minimized && tick % 30 == 0) Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0013);
+                if (settings.TopMost && Visible && !Minimized && !front.Fullscreen && tick % 30 == 0) Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0013);
             }
             else if (Visible) audio.ReadLevels();
             if (Visible) Invalidate();
@@ -774,11 +1154,18 @@ namespace KnobTarget
             Invalidate();
         }
 
+        /// <summary>Moves the window back if a part of it is outside the monitor.</summary>
+        void KeepOnScreen()
+        {
+            Rectangle a = Screen.FromRectangle(Bounds).WorkingArea;
+            Location = new Point(Math.Max(a.Left, Math.Min(Left, a.Right - Width)), Math.Max(a.Top, Math.Min(Top, a.Bottom - Height)));
+        }
+
         void PlaceWindow()
         {
             var r = new Rectangle(settings.X, settings.Y, Width, HeaderH);
             foreach (Screen s in Screen.AllScreens)
-                if (settings.X != int.MinValue && s.WorkingArea.IntersectsWith(r)) { Location = r.Location; return; }
+                if (settings.X != int.MinValue && s.WorkingArea.IntersectsWith(r)) { Location = r.Location; KeepOnScreen(); return; }
             // First start: prefer the second monitor.
             Screen target = Screen.PrimaryScreen;
             foreach (Screen s in Screen.AllScreens) if (!s.Primary) { target = s; break; }
@@ -860,7 +1247,7 @@ namespace KnobTarget
         {
             base.OnMouseUp(e);
             if (e.Button != MouseButtons.Left) return;
-            if (draggingWindow) SavePosition();
+            if (draggingWindow) { KeepOnScreen(); SavePosition(); }
             Entry p = pressedEntry;
             bool dropped = draggingRow;
             draggingWindow = draggingBar = draggingRow = false;
@@ -930,13 +1317,22 @@ namespace KnobTarget
                 menu.Items.Add(new ToolStripSeparator());
             }
             if (!Visible || Minimized) menu.Items.Add(Item(L.T("Show window", "Fenster anzeigen"), false, ShowWindow));
-            ToolStripMenuItem step = Item(L.T("Step size", "Schrittweite"), false, null);
+            ToolStripMenuItem step = Item(L.T("Volume per notch", "Lautstärke pro Raste"), false, null);
             foreach (int n in new[] { 1, 2, 3, 5, 10 })
             {
                 int value = n;
                 step.DropDownItems.Add(Item(n + " %", settings.Step == n, delegate { settings.Step = value; settings.Save(); }));
             }
             menu.Items.Add(step);
+            ToolStripMenuItem speed = Item(L.T("Switching speed", "Wechselgeschwindigkeit"), false, null);
+            foreach (int n in new[] { 1, 2, 3, 5 })
+            {
+                int value = n;
+                speed.DropDownItems.Add(Item(n == 1 ? L.T("Very fast (every notch)", "Sehr schnell (jede Raste)") : n == 2 ? L.T("Fast (2 notches)", "Schnell (2 Rasten)")
+                    : n == 3 ? L.T("Normal (3 notches)", "Normal (3 Rasten)") : L.T("Slow (5 notches)", "Langsam (5 Rasten)"),
+                    settings.SwitchNotches == n, delegate { settings.SwitchNotches = value; settings.Save(); }));
+            }
+            menu.Items.Add(speed);
             ToolStripMenuItem mod = Item(L.T("Switch app with", "Programm wechseln mit"), false, null);
             foreach (int m in new[] { 2, 1, 4 })
             {
@@ -944,8 +1340,40 @@ namespace KnobTarget
                 mod.DropDownItems.Add(Item((m == 1 ? "Alt" : m == 4 ? L.T("Shift", "Umschalt") : L.T("Ctrl", "Strg")) + L.T(" + knob", " + Rad"), settings.Modifier == m,
                     delegate { settings.Modifier = value; settings.Save(); Invalidate(); }));
             }
+            mod.DropDownItems.Add(new ToolStripSeparator());
+            mod.DropDownItems.Add(Item(L.T("Skip master volume", "Gesamtlautstärke überspringen"), settings.SkipMaster, delegate { settings.SkipMaster = !settings.SkipMaster; settings.Save(); }));
             menu.Items.Add(mod);
             menu.Items.Add(Item(L.T("Always on top", "Immer im Vordergrund"), settings.TopMost, delegate { settings.TopMost = !settings.TopMost; TopMost = settings.TopMost; settings.Save(); }));
+            ToolStripMenuItem game = Item(L.T("Game mode", "Spielmodus"), false, null);
+            string[] modes = { L.T("Off", "Aus"), L.T("Automatic in fullscreen", "Automatisch im Vollbild"), L.T("Always", "Immer") };
+            foreach (int m in new[] { 1, 2, 0 })
+            {
+                int value = m;
+                game.DropDownItems.Add(Item(modes[m], settings.GameMode == m, delegate { settings.GameMode = value; guardFailed = false; settings.Save(); UpdateGuard(); }));
+            }
+            menu.Items.Add(game);
+            ToolStripMenuItem ov = Item(L.T("Overlay in games", "Overlay im Spiel"), false, null);
+            string[] when = { L.T("Off", "Aus"), L.T("When you turn or press", "Beim Drehen und Drücken"), L.T("Always in fullscreen", "Immer im Vollbild") };
+            foreach (int m in new[] { 1, 2, 0 })
+            {
+                int value = m;
+                ov.DropDownItems.Add(Item(when[m], settings.Overlay == m, delegate { settings.Overlay = value; settings.Save(); }));
+            }
+            ov.DropDownItems.Add(new ToolStripSeparator());
+            ov.DropDownItems.Add(Item(L.T("Current app only", "Nur aktuelles Programm"), !settings.OverlayAll, delegate { settings.OverlayAll = false; settings.Save(); }));
+            ov.DropDownItems.Add(Item(L.T("Icons of all apps", "Symbole aller Programme"), settings.OverlayAll, delegate { settings.OverlayAll = true; settings.Save(); }));
+            ov.DropDownItems.Add(new ToolStripSeparator());
+            string[] places = { L.T("Top left", "Oben links"), L.T("Top center", "Oben Mitte"), L.T("Top right", "Oben rechts"), L.T("Bottom left", "Unten links"), L.T("Bottom right", "Unten rechts") };
+            for (int m = 0; m < places.Length; m++)
+            {
+                int value = m;
+                ov.DropDownItems.Add(Item(places[m], settings.OverlayPlace == m, delegate { settings.OverlayPlace = value; settings.Save(); }));
+            }
+            ov.DropDownItems.Add(new ToolStripSeparator());
+            ov.DropDownItems.Add(Item(L.T("Also try in exclusive fullscreen (may flicker)", "Auch im exklusiven Vollbild versuchen (kann flackern)"), settings.OverlayExclusive,
+                delegate { settings.OverlayExclusive = !settings.OverlayExclusive; settings.Save(); }));
+            menu.Items.Add(ov);
+            menu.Items.Add(Item(L.T("Step aside in fullscreen", "Fenster im Vollbild ausblenden"), settings.HideInFullscreen, delegate { settings.HideInFullscreen = !settings.HideInFullscreen; settings.Save(); }));
             menu.Items.Add(Item(L.T("Alternative knob detection", "Alternative Rad-Erkennung"), settings.Hook, delegate { settings.Hook = !settings.Hook; settings.Save(); UpdateHook(); Invalidate(); }));
             ToolStripMenuItem lang = Item(L.T("Language", "Sprache"), false, null);
             foreach (string c in new[] { "en", "de" })
@@ -964,6 +1392,9 @@ namespace KnobTarget
             if (settings.Hidden.Count > 0)
                 menu.Items.Add(Item(L.T("Show all hidden apps (", "Alle versteckten wieder anzeigen (") + settings.Hidden.Count + ")", false, delegate { settings.Hidden.Clear(); settings.Save(); LayoutRows(); }));
             menu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem about = Item("KnobTarget " + Program.Version, false, null);
+            about.Enabled = false;
+            menu.Items.Add(about);
             menu.Items.Add(Item(L.T("Quit", "Beenden"), false, delegate { quitting = true; Close(); }));
         }
 
@@ -1004,7 +1435,7 @@ namespace KnobTarget
             }
         }
 
-        void ShowWindow() { Show(); if (Minimized) WindowState = FormWindowState.Normal; TopMost = settings.TopMost; Invalidate(); }
+        void ShowWindow() { steppedAside = false; Show(); if (Minimized) WindowState = FormWindowState.Normal; TopMost = settings.TopMost; Invalidate(); }
         void HideWindow()
         {
             Hide();
@@ -1016,14 +1447,16 @@ namespace KnobTarget
         {
             if (!quitting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; HideWindow(); return; }
             timer.Stop();
-            SavePosition();
+            StopGuard();
+            overlay.Close();
+            if (!steppedAside) SavePosition(); else settings.Save();
             tray.Visible = false;
             base.OnFormClosing(e);
         }
 
         // ---- Painting
 
-        static GraphicsPath Round(RectangleF r)
+        internal static GraphicsPath Round(RectangleF r)
         {
             var p = new GraphicsPath();
             float d = Math.Min(r.Height, r.Width);
@@ -1034,12 +1467,14 @@ namespace KnobTarget
             return p;
         }
 
-        static void Pill(Graphics g, Color c, RectangleF r)
+        internal static void Pill(Graphics g, Color c, RectangleF r)
         {
             using (var b = new SolidBrush(c)) using (GraphicsPath p = Round(r)) g.FillPath(b, p);
         }
 
-        void Speaker(Graphics g, Rectangle area, bool muted, Color c)
+        void Speaker(Graphics g, Rectangle area, bool muted, Color c) { DrawSpeaker(g, area, muted, c, dpi); }
+
+        internal static void DrawSpeaker(Graphics g, Rectangle area, bool muted, Color c, float dpi)
         {
             float cx = area.Left + area.Width / 2f - 2 * dpi, cy = area.Top + area.Height / 2f, u = dpi;
             using (var b = new SolidBrush(c))
@@ -1128,7 +1563,7 @@ namespace KnobTarget
             string foot = audio.LastError != null ? L.T("Cannot read audio sessions (", "Tonquellen nicht lesbar (") + audio.LastError + ")"
                 : tick < flashUntil ? flash
                 : failedKeys > 0 && hook == IntPtr.Zero ? L.T("Knob is in use by another program", "Rad ist von anderem Programm belegt")
-                : tab == 1 ? L.T("Click the eye to show an app again", "Auge anklicken: wieder anzeigen") : ModName + L.T(" + knob: switch app", " + Rad: Programm wechseln");
+                : guarding ? L.T("Game mode active", "Spielmodus aktiv") : tab == 1 ? L.T("Click the eye to show an app again", "Auge anklicken: wieder anzeigen") : ModName + L.T(" + knob: switch app", " + Rad: Programm wechseln");
             TextRenderer.DrawText(g, foot, smallFont, new Rectangle(0, Height - FooterH, Width, FooterH),
                 audio.LastError != null || (failedKeys > 0 && hook == IntPtr.Zero && tick >= flashUntil) ? Red : Dim, mid);
             using (var p = new Pen(Track)) g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
@@ -1180,20 +1615,194 @@ namespace KnobTarget
         }
     }
 
+    // ---------------------------------------------------------------- Overlay
+
+    /// <summary>Small display on top of borderless games. Mouse clicks go straight through it.</summary>
+    class OverlayForm : Form
+    {
+        readonly System.Windows.Forms.Timer fade = new System.Windows.Forms.Timer();
+        string drawn = "";
+        List<Entry> icons;
+        Rectangle area;
+        int place;
+        float dpi = 1f;
+        bool keep;
+        int hideAt;
+        byte alpha;
+        Bitmap picture;
+        Point at;
+
+        public OverlayForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            AutoScaleMode = AutoScaleMode.None;
+            StartPosition = FormStartPosition.Manual;
+            Text = "KnobTarget overlay";
+            fade.Interval = 30;
+            fade.Tick += delegate { OnFade(); };
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams p = base.CreateParams;
+                p.ExStyle |= 0x08000000 | 0x00080000 | 0x00000020 | 0x00000080 | 0x00000008; // NOACTIVATE, LAYERED, TRANSPARENT, TOOLWINDOW, TOPMOST
+                return p;
+            }
+        }
+
+        public void Present(List<Entry> all, Entry target, Rectangle monitor, int where, float scale, bool always, bool changed)
+        {
+            if (area != monitor || place != where) drawn = "";
+            icons = all; area = monitor; place = where; dpi = scale; keep = always;
+            if (changed || !Visible) hideAt = Environment.TickCount + 1600;
+            if (alpha != 255 || !Visible) { alpha = 255; drawn = ""; }
+            Draw(target);
+            if (!Visible)
+            {
+                Show();
+                Native.SetLayered(Handle, picture, at, alpha);
+                Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0013);
+            }
+            if (!keep) fade.Start(); else fade.Stop();
+        }
+
+        /// <summary>Updates the numbers while it is visible, without keeping it open longer.</summary>
+        public void Refresh(Entry target)
+        {
+            if (!Visible) return;
+            if (keep) { keep = false; hideAt = Environment.TickCount; fade.Start(); }
+            Draw(target);
+        }
+
+        public void Vanish()
+        {
+            fade.Stop();
+            keep = false;
+            if (Visible) Hide();
+        }
+
+        void OnFade()
+        {
+            int left = hideAt - Environment.TickCount;
+            if (left > 0) return;
+            if (left < -240) { Vanish(); return; }
+            alpha = (byte)Math.Max(0, 255 + left * 255 / 240);
+            if (picture != null) Native.SetLayered(Handle, picture, at, alpha);
+        }
+
+        int S(float v) { return (int)Math.Round(v * dpi); }
+
+        void Draw(Entry target)
+        {
+            string value = !target.Present ? L.T("no audio", "kein Ton") : target.Muted ? L.T("muted", "stumm") : (int)Math.Round(target.Volume * 100) + " %";
+            string state = target.Key + value;
+            if (icons != null) foreach (Entry e in icons) state += "|" + e.Key + e.Muted;
+            if (state == drawn && picture != null) return;
+            drawn = state;
+
+            var row = icons ?? new List<Entry> { target };
+            int cell = S(36), h = S(44), pad = S(6), bar = S(76), text = S(54);
+            int w = pad + row.Count * cell + S(6) + bar + S(8) + text + S(10);
+            var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            using (var font = new Font("Segoe UI", 13f * dpi, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                MainForm.Pill(g, Color.FromArgb(225, MainForm.Bg), new RectangleF(0, 0, w - 1, h - 1));
+                int x = pad;
+                foreach (Entry e in row)
+                {
+                    bool sel = e == target;
+                    var box = new Rectangle(x + (cell - S(24)) / 2, (h - S(24)) / 2, S(24), S(24));
+                    if (sel && icons != null) MainForm.Pill(g, Color.FromArgb(120, MainForm.Accent), new RectangleF(x + S(1), S(5), cell - S(2), h - S(11)));
+                    if (e.IsMaster) MainForm.DrawSpeaker(g, box, e.Muted, Color.FromArgb(sel ? 255 : 120, MainForm.Fg), dpi);
+                    else if (e.Icon != null)
+                        using (var look = new System.Drawing.Imaging.ImageAttributes())
+                        {
+                            look.SetColorMatrix(new System.Drawing.Imaging.ColorMatrix { Matrix33 = sel ? 1f : 0.45f });
+                            g.DrawImage(e.Icon, box, 0, 0, e.Icon.Width, e.Icon.Height, GraphicsUnit.Pixel, look);
+                        }
+                    x += cell;
+                }
+                x += S(6);
+                var track = new RectangleF(x, (h - S(6)) / 2f, bar, S(6));
+                MainForm.Pill(g, Color.FromArgb(90, 255, 255, 255), track);
+                if (target.Present && target.Volume > 0.004f)
+                    MainForm.Pill(g, target.Muted ? MainForm.Dim : MainForm.Accent, new RectangleF(x, track.Top, Math.Max(track.Height, bar * Math.Min(1f, target.Volume)), track.Height));
+                using (var brush = new SolidBrush(target.Muted && target.Present ? MainForm.Red : MainForm.Fg))
+                using (var format = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                    g.DrawString(value, font, brush, new RectangleF(x + bar + S(8), 0, text + S(12), h), format);
+            }
+            int m = S(16);
+            at = new Point(place == 0 || place == 3 ? area.Left + m : place == 1 ? area.Left + (area.Width - w) / 2 : area.Right - w - m,
+                place <= 2 ? area.Top + m : area.Bottom - h - m);
+            if (picture != null) picture.Dispose();
+            picture = bmp;
+            if (IsHandleCreated) Native.SetLayered(Handle, picture, at, alpha);
+        }
+    }
+
+    /// <summary>Diagnostic log for bug reports. Only written if a file named KnobTarget-Log.txt already exists next to the program.</summary>
+    static class Log
+    {
+        static readonly string FilePath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "KnobTarget-Log.txt");
+        static readonly bool Enabled = File.Exists(FilePath);
+        static string last = "";
+        static float lastMaster = -1f;
+
+        public static void Line(string text)
+        {
+            if (!Enabled) return;
+            try { if (new FileInfo(FilePath).Length < 2000000) File.AppendAllText(FilePath, DateTime.Now.ToString("HH:mm:ss.fff ") + text + "\r\n"); }
+            catch { }
+        }
+        public static void State(string text) { if (Enabled && text != last) { last = text; Line(text); } }
+        public static void Master(float level, bool guarding)
+        {
+            if (!Enabled || Math.Abs(level - lastMaster) < 0.004f) return;
+            lastMaster = level;
+            Line("master now " + level + " guard=" + guarding);
+        }
+    }
+
     static class Program
     {
+        public static readonly string Version = "1.1";
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
-        public static int ShowMessage;
+        public static int ShowMessage, ReplaceMessage;
+
+        static bool TryTake(Mutex mutex, int wait)
+        {
+            try { return mutex.WaitOne(wait); }
+            catch (AbandonedMutexException) { return true; }
+        }
 
         [STAThread]
         static void Main()
         {
             ShowMessage = RegisterWindowMessage("KnobTarget.Show");
-            bool first;
-            using (var mutex = new Mutex(true, "KnobTarget.SingleInstance", out first))
+            ReplaceMessage = RegisterWindowMessage("KnobTarget.Replace");
+            using (var mutex = new Mutex(false, "KnobTarget.SingleInstance"))
             {
-                if (!first) { PostMessage((IntPtr)0xFFFF, ShowMessage, IntPtr.Zero, IntPtr.Zero); return; }
+                if (!TryTake(mutex, 0))
+                {
+                    // Starting it again replaces the running copy, so an update never talks to an old version.
+                    PostMessage((IntPtr)0xFFFF, ReplaceMessage, (IntPtr)Process.GetCurrentProcess().Id, IntPtr.Zero);
+                    if (!TryTake(mutex, 4000))
+                    {
+                        MessageBox.Show(L.T("An older version of KnobTarget is still running. Right-click its icon next to the clock, choose Quit and start this version again.",
+                            "Eine ältere Version von KnobTarget läuft noch. Klick mit der rechten Maustaste auf das Symbol neben der Uhr, wähle „Beenden“ und starte diese Version erneut."), "KnobTarget " + Version);
+                        return;
+                    }
+                }
+                Log.Line("start version " + Version + ", Windows " + Environment.OSVersion.Version);
                 Native.SetProcessDPIAware();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);

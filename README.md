@@ -13,6 +13,7 @@ Turn down Spotify without touching your game. Mute YouTube without leaving fulls
 - **Per-app volume from your keyboard knob:** the knob and the mute key act on the selected app only.
 - **Switch apps without Alt+Tab:** hold <kbd>Ctrl</kbd> and turn the knob. Alt or Shift work too.
 - **Never steals focus:** clicking the window leaves your game or video active.
+- **Made for games:** works in fullscreen, with a small overlay that shows the current app and its volume.
 - **Clear overview:** the volume of every app at a glance, with a green dot for apps that are playing sound.
 - **Tidy list:** move apps you do not need to the *Hidden* tab.
 - **Small and private:** one small file, no account, no network access, no telemetry.
@@ -44,7 +45,7 @@ Requires Windows 10 or 11. The .NET Framework 4.8 it uses is normally already in
 | Drag a slider, click a speaker | Changes any other app directly |
 | Click the eye | Moves an app to *Hidden* and back |
 
-Step size, language, always on top and start with Windows are in the ☰ menu.
+Volume per notch, switching speed, overlay, language, always on top and start with Windows are in the ☰ menu.
 
 ## FAQ
 
@@ -52,7 +53,11 @@ Step size, language, always on top and start with Windows are in the ☰ menu.
 
 **YouTube and Netflix show up as one entry.** Windows treats all tabs of a browser as one app. Use two different browsers to control them separately.
 
-**I cannot see the window over my game.** Games in exclusive fullscreen cover other windows. Use borderless mode or put the window on a second monitor.
+**I cannot see the overlay in my game.** Real exclusive fullscreen hides all other windows. Use borderless mode, or try ☰ → *Overlay in games* → *Also try in exclusive fullscreen*.
+
+**What does game mode do?** Some games keep global hotkeys from working. In fullscreen, KnobTarget then notices that the master volume changed, puts it back and changes the selected app instead. It does not intercept any keys for this. If the master volume is at 100 %, it is lowered to 96 % during the game and restored afterwards.
+
+**How do I report a bug?** Create an empty file named `KnobTarget-Log.txt` next to `KnobTarget.exe`, restart the app, reproduce the problem and attach the file. It contains times, volumes and the names of the apps you used, so check it first.
 
 **Is it safe with anti-cheat?** KnobTarget does not touch game processes. By default it uses ordinary Windows hotkeys. The alternative detection uses a keyboard hook that only reacts to the three volume keys, which some anti-cheat systems may view more critically. There is no guarantee for any particular game.
 

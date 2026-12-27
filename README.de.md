@@ -18,7 +18,7 @@ Mach Spotify leiser, ohne dass dein Spiel leiser wird, oder schalte YouTube stum
 | Regler ziehen, Lautsprecher anklicken | ändert andere Programme direkt |
 | Auge anklicken | verschiebt ein Programm nach *Versteckt* und zurück |
 
-Schrittweite, Sprache, „Immer im Vordergrund“ und „Mit Windows starten“ findest du im Menü ☰.
+Lautstärke pro Raste, Wechselgeschwindigkeit, Overlay, Sprache, „Immer im Vordergrund“ und „Mit Windows starten“ findest du im Menü ☰.
 
 ## Welche Tastaturen funktionieren?
 
@@ -27,6 +27,10 @@ Alle, deren Rad oder Tasten die normalen Lautstärkesignale von Windows senden, 
 ## Häufige Fragen
 
 **Das Rad ändert weiter die Gesamtlautstärke.** Schalte ☰ → *Alternative Rad-Erkennung* ein.
+
+**Ich sehe das Overlay im Spiel nicht.** Echtes exklusives Vollbild verdeckt alle anderen Fenster. Nutze den Modus „Randlos“ oder probier ☰ → *Overlay im Spiel* → *Auch im exklusiven Vollbild versuchen*.
+
+**Was macht der Spielmodus?** Manche Spiele blockieren globale Tasten. KnobTarget bemerkt im Vollbild dann, dass sich die Gesamtlautstärke geändert hat, setzt sie zurück und ändert stattdessen das gewählte Programm. Tasten fängt es dafür nicht ab. Steht die Gesamtlautstärke auf 100 %, wird sie im Spiel auf 96 % gesenkt und danach wiederhergestellt.
 
 **YouTube und Netflix sind ein einziger Eintrag.** Windows behandelt alle Tabs eines Browsers als ein Programm. Mit zwei verschiedenen Browsern kannst du sie getrennt regeln.
 
